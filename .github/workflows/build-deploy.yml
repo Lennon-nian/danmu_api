@@ -39,11 +39,12 @@ jobs:
 
       - name: Check deployment needed
         id: need
-        uses: appleboy/ssh-action@v1.0.3
+        uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ env.DEPLOY_HOST }}
           username: ${{ env.DEPLOY_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
+          capture_stdout: true
           script: |
             STATE="${{ env.STATE_FILE }}"
             LAST=$(cat "$STATE" 2>/dev/null || echo "none")
