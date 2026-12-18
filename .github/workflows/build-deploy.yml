@@ -84,6 +84,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Pull image for transfer
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        run: docker pull ${{ env.IMAGE_FULL }}
+
+      - name: Save image as tar.gz
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        run: |
+          set -o pipefail
+          docker save ${{ env.IMAGE_FULL }} | gzip -1 > danmu_api.tar.gz
+          ls -lh danmu_api.tar.gz
+
+      - name: Transfer image to server
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        uses: appleboy/scp-action@v1.0.0
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          source: danmu_api.tar.gz
+          target: ${{ env.DEPLOY_DIR }}/
+          overwrite: true
+          command_timeout: 20m
+
       - name: Deploy to server
         if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
         uses: appleboy/ssh-action@v1.0.3
@@ -92,13 +115,14 @@ jobs:
           username: ${{ env.DEPLOY_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
           script_stop: true
-          envs: GHCR_TOKEN
+          command_timeout: 30m
           script: |
             set -e
-            echo "===== 1. 登录 GHCR ====="
-            echo "$GHCR_TOKEN" | docker login ${{ env.REGISTRY }} -u ${{ github.repository_owner }} --password-stdin
-
             cd ${{ env.DEPLOY_DIR }}
+
+            echo "===== 1. 载入镜像（不走 GHCR 拉取）====="
+            docker load -i danmu_api.tar.gz
+            docker image inspect ${{ env.IMAGE_FULL }} >/dev/null
 
             echo "===== 2. 首次迁移 compose 到 GHCR（幂等）====="
             if ! grep -q '${{ env.IMAGE_FULL }}' docker-compose.yml; then
@@ -113,14 +137,11 @@ jobs:
             OLD_IMAGE=$(docker inspect --format='{{.Image}}' danmu-api 2>/dev/null || echo "")
             echo "旧镜像ID: $OLD_IMAGE"
 
-            echo "===== 4. 拉取新镜像 ====="
-            docker compose pull danmu-api
-
-            echo "===== 5. 重建容器 ====="
+            echo "===== 4. 重建容器 ====="
             docker compose rm -sf danmu-api
             docker compose up -d danmu-api
 
-            echo "===== 6. 健康检查 ====="
+            echo "===== 5. 健康检查 ====="
             OK=0
             for i in $(seq 1 20); do
               CODE=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9321${{ env.TOKEN_PATH }}")
@@ -133,7 +154,7 @@ jobs:
               sleep 3
             done
 
-            echo "===== 7. 失败回滚 ====="
+            echo "===== 6. 失败回滚 ====="
             if [ "$OK" != "1" ]; then
               echo "健康检查失败，回滚"
               docker compose rm -sf danmu-api
@@ -141,17 +162,17 @@ jobs:
                 docker tag "$OLD_IMAGE" ${{ env.IMAGE_FULL }} 2>/dev/null || true
               fi
               docker compose up -d danmu-api
+              rm -f danmu_api.tar.gz
               sleep 5
               echo "::error::部署失败已回滚"
               exit 1
             fi
 
-            echo "===== 8. 记录指纹 ====="
+            echo "===== 7. 记录指纹 ====="
             echo "${{ steps.sha.outputs.short }}" > "${{ env.STATE_FILE }}"
 
-            echo "===== 9. 清理 ====="
+            echo "===== 8. 清理 ====="
+            rm -f danmu_api.tar.gz
             docker image prune -f >/dev/null 2>&1 || true
 
             echo "部署完成：${{ steps.sha.outputs.short }}"
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
