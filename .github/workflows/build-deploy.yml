@@ -1,0 +1,156 @@
+name: Build GHCR & Deploy Danmu API
+
+on:
+  schedule:
+    - cron: "10 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: danmu-deploy
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: lennon-nian/danmu_api
+  IMAGE_FULL: ghcr.io/lennon-nian/danmu_api:latest
+  DEPLOY_HOST: 47.110.138.3
+  DEPLOY_USER: root
+  DEPLOY_DIR: /opt/danmu
+  TOKEN_PATH: /87654321
+  STATE_FILE: /opt/danmu/.deployed_sha
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve commit SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Check deployment needed
+        id: need
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          script: |
+            STATE="${{ env.STATE_FILE }}"
+            LAST=$(cat "$STATE" 2>/dev/null || echo "none")
+            THIS="${{ steps.sha.outputs.short }}"
+            echo "服务器已部署: $LAST ｜ 本次提交: $THIS"
+            if [ "$LAST" = "$THIS" ]; then
+              echo "RESULT_SKIP_YES"
+            else
+              echo "RESULT_SKIP_NO"
+            fi
+
+      - name: Report skip
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_YES')
+        run: echo "代码未更新（${{ steps.sha.outputs.short }} 已部署），跳过本次构建与部署。"
+
+      - name: Set up Docker Buildx
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_FULL }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.sha.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to server
+        if: contains(steps.need.outputs.stdout, 'RESULT_SKIP_NO')
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.DEPLOY_HOST }}
+          username: ${{ env.DEPLOY_USER }}
+          password: ${{ secrets.SERVER_PASSWORD }}
+          script_stop: true
+          envs: GHCR_TOKEN
+          script: |
+            set -e
+            echo "===== 1. 登录 GHCR ====="
+            echo "$GHCR_TOKEN" | docker login ${{ env.REGISTRY }} -u ${{ github.repository_owner }} --password-stdin
+
+            cd ${{ env.DEPLOY_DIR }}
+
+            echo "===== 2. 首次迁移 compose 到 GHCR（幂等）====="
+            if ! grep -q '${{ env.IMAGE_FULL }}' docker-compose.yml; then
+              cp -n docker-compose.yml docker-compose.yml.bak-pre-ghcr
+              sed -i 's#image:.*danmu-api.*#image: ${{ env.IMAGE_FULL }}#' docker-compose.yml
+              echo "已切换到 GHCR 镜像"
+            else
+              echo "compose 已指向 GHCR"
+            fi
+
+            echo "===== 3. 记录旧镜像 ID ====="
+            OLD_IMAGE=$(docker inspect --format='{{.Image}}' danmu-api 2>/dev/null || echo "")
+            echo "旧镜像ID: $OLD_IMAGE"
+
+            echo "===== 4. 拉取新镜像 ====="
+            docker compose pull danmu-api
+
+            echo "===== 5. 重建容器 ====="
+            docker compose rm -sf danmu-api
+            docker compose up -d danmu-api
+
+            echo "===== 6. 健康检查 ====="
+            OK=0
+            for i in $(seq 1 20); do
+              CODE=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9321${{ env.TOKEN_PATH }}")
+              if [ "$CODE" = "200" ]; then
+                echo "健康检查通过 (HTTP 200)"
+                OK=1
+                break
+              fi
+              echo "第 ${i} 次: HTTP $CODE，等待..."
+              sleep 3
+            done
+
+            echo "===== 7. 失败回滚 ====="
+            if [ "$OK" != "1" ]; then
+              echo "健康检查失败，回滚"
+              docker compose rm -sf danmu-api
+              if [ -n "$OLD_IMAGE" ]; then
+                docker tag "$OLD_IMAGE" ${{ env.IMAGE_FULL }} 2>/dev/null || true
+              fi
+              docker compose up -d danmu-api
+              sleep 5
+              echo "::error::部署失败已回滚"
+              exit 1
+            fi
+
+            echo "===== 8. 记录指纹 ====="
+            echo "${{ steps.sha.outputs.short }}" > "${{ env.STATE_FILE }}"
+
+            echo "===== 9. 清理 ====="
+            docker image prune -f >/dev/null 2>&1 || true
+
+            echo "部署完成：${{ steps.sha.outputs.short }}"
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
