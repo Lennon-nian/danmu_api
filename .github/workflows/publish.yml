@@ -1,0 +1,61 @@
+name: Publish Danmu Image
+
+# 与 OpenStrm 一致的发布链路：GitHub Actions 构建 -> Docker Hub -> 服务器 1ms 加速器拉取
+# 每天在 Fork Sync (UTC 00:00) 之后运行，把已同步的上游 main 构建成自有镜像。
+# 本仓库 main 不修改上游源码（仅新增本 workflow），因此 Fork Sync 不会冲突。
+on:
+  schedule:
+    - cron: "30 0 * * *"   # 北京时间 08:30
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # 登录后手动拉取 BuildKit，绕过 Docker Hub 匿名限速
+      - name: Pull BuildKit image
+        run: docker pull moby/buildkit:buildx-stable-1
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Resolve image and version
+        id: meta
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          IMAGE="docker.io/$(echo "$DOCKER_USER" | tr '[:upper:]' '[:lower:]')/danmu-api"
+          VERSION=$(grep "VERSION:" danmu_api/configs/globals.js | sed -E "s/.*VERSION: '(.*)'.*/\1/" | head -1)
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION:-latest}" >> "$GITHUB_OUTPUT"
+          echo "short=${SHORT_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:v${{ steps.meta.outputs.version }}
+            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify pushed image
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: docker buildx imagetools inspect "${IMAGE}:latest"
