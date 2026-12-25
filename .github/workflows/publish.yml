@@ -5,7 +5,7 @@ name: Publish Danmu Image
 # 本仓库 main 不修改上游源码（仅新增本 workflow），因此 Fork Sync 不会冲突。
 on:
   schedule:
-    - cron: "30 0 * * *"   # 北京时间 08:30
+    - cron: "0 7 * * *"     # 北京时间 15:00，晚于 Fork Sync 实际执行(约 13:40)
   workflow_dispatch:
 
 permissions:
