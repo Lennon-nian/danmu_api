@@ -1,0 +1,4 @@
+# 自有发布镜像：与上游官方镜像同源，仅加固定 label，所有基础层复用加速器已缓存的官方层。
+# 文件名独立于上游 Dockerfile，避免 Fork Sync 冲突。
+FROM logvar/danmu-api:latest
+LABEL org.opencontainers.image.source="https://github.com/Lennon-nian/danmu_api"
